@@ -34,14 +34,29 @@ jobs:
       - name: Detect primary interface
         id: detect_iface
         run: |
-          IFACE=$(ip route | grep default | awk '{print $5}' | head -1)
+          IFACE=$(ip -4 route show default | awk '
+            { dev=""; metric=0; for (i=1; i<=NF; i++) {
+                if ($i == "dev") dev=$(i+1)
+                if ($i == "metric") metric=$(i+1)
+              }
+              if (dev != "" && (best == "" || metric < best_metric)) {
+                best=dev; best_metric=metric
+              }
+            }
+            END { print best }')
+          if [ -z "$IFACE" ]; then
+            IFACE=$(ip -6 route show default | awk '
+              { for (i=1; i<=NF; i++) if ($i == "dev") { print $(i+1); exit } }')
+          fi
           echo "interface=$IFACE" >> $GITHUB_OUTPUT
           echo "Detected interface: $IFACE"
 
       - name: Debug - print detected interface value
         run: |
-          echo "Interface from output: ${{ steps.detect_iface.outputs.interface }}"
-          echo "Length: ${{ steps.detect_iface.outputs.interface | length }}"
+          IFACE="${{ steps.detect_iface.outputs.interface }}"
+          test -n "$IFACE"
+          echo "Interface from output: $IFACE"
+          echo "Length: ${#IFACE}"
 
       - name: Debug - show interface and tc state before test
         run: |
@@ -49,9 +64,6 @@ jobs:
           ip link show ${{ steps.detect_iface.outputs.interface }}
           echo "=== tc qdisc before ==="
           sudo tc qdisc show dev ${{ steps.detect_iface.outputs.interface }}
-          echo "=== IFB state before ==="
-          sudo ip link show ifb0 2>/dev/null || echo "ifb0 not present"
-          sudo tc qdisc show dev ifb0 2>/dev/null || echo "no qdisc on ifb0"
 
       - name: Test download limit (--down --mbit)
         run: |
@@ -77,6 +89,13 @@ jobs:
           sudo ./intlimiter --clear
           sudo ./intlimiter --status
 
+      - name: Test batch limits and IPv6-aware configuration
+        run: |
+          sudo ./intlimiter --down --mbit 20 --interface "${{ steps.detect_iface.outputs.interface }}" \
+            --up --mbit 10 --interface "${{ steps.detect_iface.outputs.interface }}"
+          sudo ./intlimiter --status
+          sudo ./intlimiter --clear --interface "${{ steps.detect_iface.outputs.interface }}"
+
       - name: Test invalid interface handling
         run: |
           set +e
@@ -87,6 +106,16 @@ jobs:
           fi
           echo "Correctly rejected invalid interface"
 
+      - name: Test interface-name injection handling
+        run: |
+          set +e
+          sudo ./intlimiter --down --mbit 10 --interface 'eth0;touch /tmp/intlimiter-pwned'
+          if [ $? -eq 0 ]; then
+            echo "ERROR: Should have rejected shell metacharacters"
+            exit 1
+          fi
+          test ! -e /tmp/intlimiter-pwned
+
       - name: Test invalid speed handling
         run: |
           set +e
@@ -96,6 +125,16 @@ jobs:
             exit 1
           fi
           echo "Correctly rejected negative speed"
+
+      - name: Test speed edge cases
+        run: |
+          set +e
+          sudo ./intlimiter --down --mbit 0 --interface "${{ steps.detect_iface.outputs.interface }}"
+          test $? -ne 0
+          sudo ./intlimiter --down --mbit 0005 --interface "${{ steps.detect_iface.outputs.interface }}"
+          test $? -ne 0
+          sudo ./intlimiter --down --mbit 1000001 --interface "${{ steps.detect_iface.outputs.interface }}"
+          test $? -ne 0
 
       - name: Test help output
         run: |

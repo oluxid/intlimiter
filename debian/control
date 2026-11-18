@@ -8,7 +8,7 @@ Homepage: https://github.com/gmamergame/intlimiter
 
 Package: intlimiter
 Architecture: all
-Depends: iproute2, bc, sudo
+Depends: iproute2, sudo, util-linux, gawk, grep
 Description: Simple bandwidth limiter for Linux
  A command-line tool to limit network interface bandwidth using Linux
  traffic control (tc). Supports limiting download and upload speeds

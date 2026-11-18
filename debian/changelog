@@ -1,3 +1,12 @@
+intlimiter (1.2.0-1) stable; urgency=medium
+
+  * Validate interface names and speed values before traffic-control changes
+  * Add atomic per-interface state, advisory locking, and signal cleanup
+  * Support multiple simultaneous limits with dynamically allocated IFB devices
+  * Add IPv6 shaping and clearer dependency and tc diagnostics
+
+ -- Hermes Agent <noreply@example.com>  Wed, 18 Nov 2026 00:00:00 +0000
+
 intlimiter (1.1.0-1) stable; urgency=medium
 
   * Hardened state handling and deterministic IFB behavior

@@ -13,7 +13,7 @@ A simple command-line tool to limit network interface bandwidth using Linux traf
 ## Requirements
 
 - Linux with `tc` (traffic control) and `ip` commands
-- `sudo`, `bc`
+- `sudo`, `flock`, `awk`, and `grep`
 - Root privileges for traffic control operations
 
 ## Installation
@@ -35,8 +35,14 @@ intlimiter --up --mbyte 10
 # Specify a particular interface
 intlimiter --down --mbit 50 --interface eth0
 
-# Clear all limits
+# Clear all tracked limits
 intlimiter --clear
+
+# Clear only one interface
+intlimiter --clear --interface eth0
+
+# Apply multiple limits in one invocation
+intlimiter --down --mbit 50 --interface eth0 --up --mbit 10 --interface eth0
 
 # Show current limits and applied qdiscs
 intlimiter --status
@@ -67,10 +73,11 @@ intlimiter --debug --down --mbit 50
 
 ## State and Concurrency
 
-- Active limit state is stored in `/var/run/intlimiter.state`
-- State mutations are guarded by a filesystem lock at `/var/run/intlimiter.locks/state`
-- IFB device name is fixed as `ifb0` so apply and clear paths are deterministic
-- `--clear` directly tears down qdiscs and IFB state instead of relying only on parsed state
+- Active limit state is stored as validated, atomic records under `/var/run/intlimiter/`
+- State mutations are guarded by an advisory lock at `/var/run/intlimiter.lock`
+- Download limits allocate an unused IFB device per interface
+- `--clear --interface <iface>` clears one interface; `--clear` without an interface clears all tracked limits
+- Both IPv4 and IPv6 traffic are redirected and shaped
 
 ## Development
 

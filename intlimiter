@@ -2,445 +2,436 @@
 
 set -euo pipefail
 
-IFB_DEV="ifb0"
-STATE_FILE="/var/run/intlimiter.state"
-LOCK_DIR="/var/run/intlimiter.locks"
-STATE_FILE_LOCK="$LOCK_DIR/state"
+STATE_DIR="${INTLIMITER_STATE_DIR:-/var/run/intlimiter}"
+LOCK_FILE="${INTLIMITER_LOCK_FILE:-/var/run/intlimiter.lock}"
 DEBUG=0
+LOCK_HELD=0
+SETUP_ACTIVE=0
+SETUP_IFACE=""
+SETUP_IFB=""
+
+readonly E_GENERAL=1
+readonly E_ARGS=2
+readonly E_DEPS=3
+readonly E_PERM=4
+readonly E_TC=5
+readonly E_STATE=6
+
+error() { echo "Error: $*" >&2; }
+warn() { echo "Warning: $*" >&2; }
+info() { echo "$*"; }
+debug() { [[ "$DEBUG" -eq 1 ]] && echo "[DEBUG $(date '+%H:%M:%S')] $*" >&2; }
+die() { local code=${2:-$E_GENERAL}; error "$1"; exit "$code"; }
+
+cleanup_on_exit() {
+    local rc=$?
+    if (( SETUP_ACTIVE == 1 )) && (( rc != 0 )); then
+        warn "Operation interrupted or failed; attempting to remove partial configuration"
+        [[ -n "$SETUP_IFB" ]] && teardown_ifb "$SETUP_IFB" || true
+        [[ -n "$SETUP_IFACE" ]] && teardown_interface "$SETUP_IFACE" || true
+    fi
+    release_state_lock
+    return "$rc"
+}
+trap cleanup_on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 acquire_state_lock() {
-    local delay=0.25
-    local attempts=20
-    local count=0
-
-    while (( count < attempts )); do
-        if mkdir "$STATE_FILE_LOCK" >/dev/null 2>&1; then
-            return 0
-        fi
-
-        sleep "$delay"
-        count=$(( count + 1 ))
-    done
-
-    die "Another intlimiter operation is in progress (lock dir: $STATE_FILE_LOCK)"
+    [[ "${INTLIMITER_STATE_LOCK:-1}" == "0" ]] && return 0
+    mkdir -p "$(dirname "$LOCK_FILE")" 2>/dev/null || die "Cannot create lock directory" "$E_STATE"
+    exec 9>"$LOCK_FILE" || die "Cannot open state lock: $LOCK_FILE" "$E_STATE"
+    flock -n 9 || die "Another intlimiter operation is in progress" "$E_STATE"
+    LOCK_HELD=1
 }
 
 release_state_lock() {
-    rmdir "$STATE_FILE_LOCK" >/dev/null 2>&1 || true
-}
-
-state_lock() {
-    if [[ "${INTLIMITER_STATE_LOCK:-1}" != "0" ]]; then
-        acquire_state_lock
+    if (( LOCK_HELD == 1 )); then
+        flock -u 9 2>/dev/null || true
+        exec 9>&- || true
+        LOCK_HELD=0
     fi
-}
-
-debug() {
-    [[ "$DEBUG" -eq 1 ]] && echo "[DEBUG] $*" >&2
-}
-
-log_error() {
-    echo "Error: $*" >&2
-}
-
-die() {
-    echo "Error: $*" >&2
-    exit 1
 }
 
 check_dependencies() {
-    local missing=()
-    local cmd
+    local missing=() cmd
+    for cmd in ip tc sudo modprobe flock awk sort grep; do
+        command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
+    done
+    (( ${#missing[@]} == 0 )) || die "Missing required commands: ${missing[*]}" "$E_DEPS"
+}
 
-    for cmd in ip tc bc sudo; do
-        if ! command -v "$cmd" >/dev/null 2>&1; then
-            missing+=("$cmd")
+check_kernel_modules() {
+    local modules=("sch_htb" "cls_u32") mod
+    [[ "${1:-}" == "down" ]] && modules+=("ifb" "sch_ingress" "act_mirred")
+    for mod in "${modules[@]}"; do
+        if ! grep -Eq "^${mod//-/_}([[:space:]]|$)" /proc/modules 2>/dev/null; then
+            sudo modprobe "$mod" 2>/dev/null ||
+                sudo modprobe -n "$mod" 2>/dev/null ||
+                die "Required kernel module '$mod' is unavailable; load it or enable it in the kernel" "$E_DEPS"
         fi
     done
-
-    if (( ${#missing[@]} > 0 )); then
-        die "Missing required commands: ${missing[*]}"
-    fi
 }
 
 usage() {
-    echo "Usage: intlimiter --down|--up --mbit|--mbyte <number> [--interface <iface>]"
-    echo "       intlimiter --clear [--interface <iface>]"
-    echo "       intlimiter --status"
-    echo "       intlimiter --debug --down --mbit 50"
-    echo ""
-    echo "Options:"
-    echo "  --down       Limit download speed"
-    echo "  --up         Limit upload speed"
-    echo "  --mbit       Speed in megabits per second"
-    echo "  --mbyte      Speed in megabytes per second"
-    echo "  --interface  Network interface (default: auto-detect)"
-    echo "  --clear      Remove speed limits"
-    echo "  --status     Show current limits and qdiscs"
-    echo "  --debug      Enable debug output"
-    exit 0
+    cat <<'USAGE'
+Usage:
+  intlimiter --down|--up --mbit|--mbyte <number> [--interface <iface>] ...
+  intlimiter --clear [--interface <iface>]
+  intlimiter --status
+
+Options:
+  --down       Limit download speed (repeatable for batch operations)
+  --up         Limit upload speed (repeatable for batch operations)
+  --mbit       Speed in megabits per second
+  --mbyte      Speed in megabytes per second
+  --interface  Network interface for the current operation
+  --clear      Remove tracked limits (all, or one interface when specified)
+  --status     Show all tracked limits and applied qdiscs
+  --debug      Enable debug output
+  -h, --help   Show this help
+USAGE
 }
 
 validate_speed() {
     local speed=$1
-    if ! [[ "$speed" =~ ^[0-9]+(\.[0-9]+)?$ ]] || (( $(echo "$speed <= 0" | bc -l) )); then
-        die "Speed must be a positive number"
-    fi
+    [[ "$speed" =~ ^(0|[1-9][0-9]*)(\.[0-9]+)?$ ]] || die "Speed must be a positive decimal without leading zeros" "$E_ARGS"
+    awk -v value="$speed" 'BEGIN { exit !(value > 0) }' || die "Speed must be greater than zero" "$E_ARGS"
 }
 
 validate_interface() {
     local iface=$1
-    if ! ip link show "$iface" >/dev/null 2>&1; then
-        die "Interface '$iface' does not exist"
-    fi
+    [[ "$iface" =~ ^[a-zA-Z0-9._-]+$ ]] || die "Invalid interface name '$iface'" "$E_ARGS"
+    ip link show "$iface" >/dev/null 2>&1 || die "Interface '$iface' does not exist" "$E_ARGS"
+}
+
+get_route_interface() {
+    local family=$1
+    ip "$family" route show default 2>/dev/null | awk '
+        {
+            dev = ""; metric = 0
+            for (i = 1; i <= NF; i++) {
+                if ($i == "dev" && i < NF) dev = $(i + 1)
+                if ($i == "metric" && i < NF) metric = $(i + 1)
+            }
+            if (dev != "" && (best == "" || metric < best_metric)) {
+                best = dev; best_metric = metric
+            }
+        }
+        END { print best }
+    '
 }
 
 get_interface() {
-    ip route | grep default | awk '{print $5}' | head -1
+    local iface
+    iface=$(get_route_interface -4)
+    [[ -n "$iface" ]] && { validate_interface "$iface"; echo "$iface"; return 0; }
+    iface=$(get_route_interface -6)
+    [[ -n "$iface" ]] && { validate_interface "$iface"; echo "$iface"; return 0; }
+    iface=$(ip -brief link show up 2>/dev/null | awk '$1 != "lo" {print $1; exit}')
+    [[ -n "$iface" ]] && { validate_interface "$iface"; echo "$iface"; return 0; }
+    return 1
+}
+
+show_available_interfaces() {
+    ip -brief link show up 2>/dev/null | awk '$1 != "lo" {print "  " $1 " (" $2 ")"}'
 }
 
 convert_to_mbit() {
-    local speed=$1
-    local unit=$2
-
-    if [ "$unit" = "mbyte" ]; then
-        echo "$speed * 8" | bc | awk '{printf "%.0f", $1}'
+    local speed=$1 unit=$2 result
+    if [[ "$unit" == "mbyte" ]]; then
+        result=$(awk -v value="$speed" 'BEGIN { printf "%.0f", value * 8 }')
     else
-        echo "$speed"
+        result=$(awk -v value="$speed" 'BEGIN { printf "%.0f", value }')
     fi
+    (( result < 1 )) && result=1
+    (( result <= 1000000 )) || die "Speed exceeds the maximum supported rate of 1000000 mbit" "$E_ARGS"
+    echo "$result"
+}
+
+state_file_for() {
+    local iface=$1 direction=$2
+    [[ "$iface" =~ ^[a-zA-Z0-9._-]+$ && "$direction" =~ ^(up|down)$ ]] || return 1
+    echo "$STATE_DIR/${iface}.${direction}.state"
 }
 
 save_state() {
-    local iface=$1
-    local direction=$2
-    local speed=$3
-    local unit=$4
-    local rate_mbit=$5
-
-    cat > "$STATE_FILE" <<STATE_EOF
-INTERFACE=$iface
-DIRECTION=$direction
-SPEED=$speed
-UNIT=$unit
-RATE_MBIT=$rate_mbit
-IFB_DEV=$IFB_DEV
-STATE_EOF
+    local iface=$1 direction=$2 speed=$3 unit=$4 rate=$5 ifb=${6:-}
+    local file tmp
+    mkdir -p "$STATE_DIR" || die "Cannot create state directory: $STATE_DIR" "$E_STATE"
+    file=$(state_file_for "$iface" "$direction") || die "Invalid state key" "$E_STATE"
+    tmp="${file}.$$"
+    {
+        printf 'INTERFACE=%s\n' "$iface"
+        printf 'DIRECTION=%s\n' "$direction"
+        printf 'SPEED=%s\n' "$speed"
+        printf 'UNIT=%s\n' "$unit"
+        printf 'RATE_MBIT=%s\n' "$rate"
+        printf 'IFB_DEV=%s\n' "$ifb"
+    } > "$tmp" || die "Cannot write state file: $file" "$E_STATE"
+    mv -f "$tmp" "$file" || die "Cannot commit state file: $file" "$E_STATE"
 }
 
-load_and_check_direction() {
-    if [[ ! -f "$STATE_FILE" ]]; then
-        return 1
-    fi
-
-    set -a
-    source "$STATE_FILE"
-    set +a
-
-    if [[ -z "${DIRECTION:-}" || -z "${INTERFACE:-}" ]]; then
-        return 1
-    fi
-
-    return 0
+clear_state_for() {
+    local file
+    file=$(state_file_for "$1" "$2") || return 1
+    rm -f "$file" || die "Cannot remove state file: $file" "$E_STATE"
 }
 
-clear_state() {
-    rm -f "$STATE_FILE" 2>/dev/null || true
+load_state_file() {
+    local file=$1 key value
+    STATE_INTERFACE=""; STATE_DIRECTION=""; STATE_SPEED=""; STATE_UNIT=""; STATE_RATE=""; STATE_IFB=""
+    [[ -f "$file" ]] || return 1
+    while IFS='=' read -r key value; do
+        case "$key" in
+            INTERFACE) STATE_INTERFACE=$value ;;
+            DIRECTION) STATE_DIRECTION=$value ;;
+            SPEED) STATE_SPEED=$value ;;
+            UNIT) STATE_UNIT=$value ;;
+            RATE_MBIT) STATE_RATE=$value ;;
+            IFB_DEV) STATE_IFB=$value ;;
+            "") ;;
+            *) return 1 ;;
+        esac
+    done < "$file"
+    [[ "$STATE_INTERFACE" =~ ^[a-zA-Z0-9._-]+$ &&
+       "$STATE_DIRECTION" =~ ^(up|down)$ &&
+       "$STATE_SPEED" =~ ^(0|[1-9][0-9]*)(\.[0-9]+)?$ &&
+       "$STATE_UNIT" =~ ^(mbit|mbyte)$ &&
+       "$STATE_RATE" =~ ^[1-9][0-9]*$ &&
+       ( -z "$STATE_IFB" || "$STATE_IFB" =~ ^ifb[0-9]+$ ) ]]
+}
+
+run_tc() {
+    local output
+    if output=$(sudo tc "$@" 2>&1); then
+        debug "tc succeeded: tc $*"
+        return 0
+    fi
+    debug "tc failed: tc $*; output: $output"
+    if [[ "$output" == *"Permission denied"* ]]; then
+        die "Permission denied for tc $*. Run as root or grant CAP_NET_ADMIN" "$E_PERM"
+    fi
+    if [[ "$output" == *"Operation not supported"* ]]; then
+        die "tc $* failed: a required kernel module may be missing ($output)" "$E_TC"
+    fi
+    die "tc $* failed: $output" "$E_TC"
+}
+
+try_tc() {
+    sudo tc "$@" >/dev/null 2>&1 || true
 }
 
 teardown_ifb() {
-    local ifb_dev=$1
-    debug "Tearing down IFB: $ifb_dev"
-    if [[ -n "$ifb_dev" ]]; then
-        if ! ip link show "$ifb_dev" >/dev/null 2>&1; then
-            debug "IFB $ifb_dev not present, skip teardown"
-            return 0
-        fi
-
-        local err=
-        if ! sudo ip link set "$ifb_dev" down 2>/dev/null; then
-            err="ip_link_down_failed"
-        fi
-
-        if ! sudo ip link del "$ifb_dev" type ifb 2>/dev/null; then
-            err="${err:+${err};}ip_link_del_failed"
-        fi
-
-        if [[ -n "$err" ]]; then
-            debug "IFB teardown warnings: $err"
-        fi
+    local ifb_dev=${1:-} errors=()
+    [[ -z "$ifb_dev" ]] && return 0
+    if ! ip link show "$ifb_dev" >/dev/null 2>&1; then return 0; fi
+    sudo ip link set "$ifb_dev" down >/dev/null 2>&1 || errors+=("could not bring down $ifb_dev")
+    sudo ip link del "$ifb_dev" type ifb >/dev/null 2>&1 || errors+=("could not delete $ifb_dev")
+    if (( ${#errors[@]} > 0 )); then
+        warn "IFB teardown failed: ${errors[*]}"
+        return 1
     fi
 }
 
 teardown_interface() {
-    local iface=$1
-    debug "Tearing down interface qdiscs: $iface"
-    local err=
-
-    if ! sudo tc qdisc del dev "$iface" ingress 2>/dev/null; then
-        err="ingress_qdisc_removal_failed"
+    local iface=$1 errors=()
+    sudo tc qdisc del dev "$iface" ingress >/dev/null 2>&1 || true
+    if sudo tc qdisc show dev "$iface" 2>/dev/null | grep -q '^qdisc '; then
+        sudo tc qdisc del dev "$iface" root >/dev/null 2>&1 || errors+=("could not remove root qdisc on $iface")
     fi
-
-    if ! sudo tc qdisc del dev "$iface" root 2>/dev/null; then
-        err="${err:+${err};}root_qdisc_removal_failed"
-    fi
-
-    if [[ -n "$err" ]]; then
-        debug "teardown warnings on $iface: $err"
+    if (( ${#errors[@]} > 0 )); then
+        warn "Interface teardown failed: ${errors[*]}"
+        return 1
     fi
 }
 
-ensure_clean_state() {
-    if ! load_and_check_direction; then
-        return 0
-    fi
-
-    debug "Found existing state: interface=$INTERFACE, direction=$DIRECTION"
-    teardown_ifb "$IFB_DEV"
-    teardown_interface "$INTERFACE"
-}
-
-get_qdisc_line() {
-    local dev=$1
-    local line
-
-    line=$(sudo tc qdisc show dev "$dev" 2>&1 | head -1 || true)
-    if [[ -z "$line" ]]; then
-        echo "(none)"
-    else
-        echo "$line"
-    fi
-}
-
-show_status() {
-    echo "=== intlimiter status ==="
-
-    if ! load_and_check_direction; then
-        echo "No active limits found."
-        echo ""
-        echo "=== Applied qdiscs ==="
-        echo "(none)"
-        return
-    fi
-
-    echo "Interface: ${INTERFACE}"
-    echo "Direction: ${DIRECTION}"
-    echo "Speed: ${SPEED} ${UNIT}"
-    echo "Rate (mbit): ${RATE_MBIT}"
-    echo "IFB device: ${IFB_DEV:-none}"
-    echo ""
-
-    echo "=== Applied qdiscs ==="
-    echo "Interface $INTERFACE: $(get_qdisc_line "$INTERFACE")"
-
-    if [[ "${DIRECTION:-}" == "down" ]] && [[ -n "${IFB_DEV:-}" ]]; then
-        echo ""
-        echo "IFB device $IFB_DEV: $(get_qdisc_line "$IFB_DEV")"
-    fi
-}
-
-clear_limits() {
-    local iface=$1
-    echo "Clearing speed limits on $iface..."
-
-    if load_and_check_direction; then
-        teardown_ifb "$IFB_DEV"
-        teardown_interface "$iface"
-    fi
-
-    clear_state
-    echo "Limits cleared."
+allocate_ifb() {
+    local i name
+    for i in $(seq 0 255); do
+        name="ifb$i"
+        if ! ip link show "$name" >/dev/null 2>&1; then echo "$name"; return 0; fi
+    done
+    die "No free IFB device is available" "$E_TC"
 }
 
 setup_ifb() {
     local ifb_dev=$1
+    sudo modprobe ifb numifbs=256 >/dev/null 2>&1 || sudo modprobe ifb >/dev/null 2>&1 || die "Failed to load the ifb kernel module" "$E_DEPS"
+    ip link show "$ifb_dev" >/dev/null 2>&1 || sudo ip link add "$ifb_dev" type ifb || die "Failed to create $ifb_dev" "$E_TC"
+    sudo ip link set "$ifb_dev" up || die "Failed to bring up $ifb_dev" "$E_TC"
+}
 
-    sudo modprobe ifb 2>/dev/null || die "Failed to load ifb module"
-
-    if ! ip link show "$ifb_dev" >/dev/null 2>&1; then
-        sudo ip link add "$ifb_dev" type ifb || die "Failed to create $ifb_dev"
+ensure_root_htb() {
+    local iface=$1
+    if ! sudo tc qdisc show dev "$iface" 2>/dev/null | grep -q 'htb'; then
+        try_tc qdisc del dev "$iface" root
+        run_tc qdisc add dev "$iface" root handle 1: htb
     fi
-    sudo ip link set "$ifb_dev" up || die "Failed to bring up $ifb_dev"
 }
 
-setup_interface() {
-    local iface=$1
-    local direction=$2
-
-    sudo tc qdisc del dev "$iface" root 2>/dev/null || debug "root qdisc removal warning on $iface during setup"
-    sudo tc qdisc add dev "$iface" root handle 1: htb || die "Failed to add qdisc on $iface"
-
-    if [[ "$direction" == "up" ]]; then
-        return 0
+setup_download() {
+    local iface=$1 ifb=$2 rate=$3
+    setup_ifb "$ifb"
+    try_tc filter del dev "$iface" parent ffff:
+    if ! sudo tc qdisc add dev "$iface" handle ffff: ingress >/dev/null 2>&1; then
+        sudo tc qdisc show dev "$iface" 2>/dev/null | grep -q 'ingress' ||
+            die "Failed to add ingress qdisc on $iface" "$E_TC"
     fi
-
-    sudo tc qdisc add dev "$iface" handle ffff: ingress 2>/dev/null || debug "ingress qdisc add warning on $iface during setup"
-    sudo tc filter add dev "$iface" parent ffff: protocol ip u32 \
-        match u32 0 0 action mirred egress redirect dev "$IFB_DEV" || \
-        die "Failed to redirect ingress traffic to IFB"
+    run_tc filter add dev "$iface" parent ffff: protocol ip u32 match u32 0 0 action mirred egress redirect dev "$ifb"
+    run_tc filter add dev "$iface" parent ffff: protocol ipv6 u32 match u32 0 0 action mirred egress redirect dev "$ifb"
+    try_tc qdisc del dev "$ifb" root
+    run_tc qdisc add dev "$ifb" root handle 1: htb
+    run_tc class replace dev "$ifb" parent 1: classid 1:1 htb rate "${rate}mbit" ceil "${rate}mbit"
+    run_tc filter add dev "$ifb" parent 1: protocol ip u32 match u32 0 0 flowid 1:1
+    run_tc filter add dev "$ifb" parent 1: protocol ipv6 u32 match u32 0 0 flowid 1:1
 }
 
-set_download_limit() {
-    local iface=$1
-    local speed=$2
-    local unit=$3
-
-    echo "Setting download limit on $iface to $speed $unit..."
-
-    local rate_mbit
-    rate_mbit=$(convert_to_mbit "$speed" "$unit")
-
-    state_lock
-    trap 'release_state_lock' RETURN
-
-    ensure_clean_state
-
-    setup_ifb "$IFB_DEV"
-    setup_interface "$iface" "down"
-
-    sudo tc qdisc del dev "$IFB_DEV" root 2>/dev/null || debug "IFB root qdisc removal warning"
-    sudo tc qdisc add dev "$IFB_DEV" root handle 1: htb || die "Failed to add qdisc on $IFB_DEV"
-    sudo tc class add dev "$IFB_DEV" parent 1: classid 1:1 htb rate "${rate_mbit}mbit" ceil "${rate_mbit}mbit" || \
-        sudo tc class replace dev "$IFB_DEV" parent 1: classid 1:1 htb rate "${rate_mbit}mbit" ceil "${rate_mbit}mbit" || \
-        die "Failed to set rate limit on IFB"
-    sudo tc filter add dev "$IFB_DEV" parent 1: protocol ip u32 match u32 0 0 flowid 1:1 || debug "IFB filter add warning, may already exist"
-
-    save_state "$iface" "down" "$speed" "$unit" "$rate_mbit"
-    echo "Download limit set to $speed $unit ($rate_mbit mbit)"
+setup_upload() {
+    local iface=$1 rate=$2
+    ensure_root_htb "$iface"
+    try_tc filter del dev "$iface" parent 1:
+    run_tc class replace dev "$iface" parent 1: classid 1:1 htb rate "${rate}mbit" ceil "${rate}mbit"
+    run_tc filter add dev "$iface" parent 1: protocol ip u32 match u32 0 0 flowid 1:1
+    run_tc filter add dev "$iface" parent 1: protocol ipv6 u32 match u32 0 0 flowid 1:1
 }
 
-set_upload_limit() {
-    local iface=$1
-    local speed=$2
-    local unit=$3
-
-    echo "Setting upload limit on $iface to $speed $unit..."
-
-    local rate_mbit
-    rate_mbit=$(convert_to_mbit "$speed" "$unit")
-
-    state_lock
-    trap 'release_state_lock' RETURN
-
-    ensure_clean_state
-    setup_interface "$iface" "up"
-
-    sudo tc class add dev "$iface" parent 1: classid 1:1 htb rate "${rate_mbit}mbit" ceil "${rate_mbit}mbit" || \
-        sudo tc class replace dev "$iface" parent 1: classid 1:1 htb rate "${rate_mbit}mbit" ceil "${rate_mbit}mbit" || \
-        die "Failed to set rate limit on $iface"
-    sudo tc filter add dev "$iface" parent 1: protocol ip u32 match u32 0 0 flowid 1:1 || debug "upload filter add warning, may already exist"
-
-    save_state "$iface" "up" "$speed" "$unit" "$rate_mbit"
-    echo "Upload limit set to $speed $unit ($rate_mbit mbit)"
+get_qdisc_line() {
+    local line
+    line=$(sudo tc qdisc show dev "$1" 2>&1 | head -1 || true)
+    [[ -n "$line" ]] && echo "$line" || echo "(none)"
 }
 
-DIRECTION=""
-UNIT=""
-SPEED=""
-INTERFACE=""
-CLEAR=0
-STATUS=0
-DEBUG=0
+show_status() {
+    local found=0 file
+    acquire_state_lock
+    echo "=== intlimiter status ==="
+    for file in "$STATE_DIR"/*.state; do
+        [[ -f "$file" ]] || continue
+        if load_state_file "$file"; then
+            found=1
+            echo "Interface: $STATE_INTERFACE"
+            echo "Direction: $STATE_DIRECTION"
+            echo "Speed: $STATE_SPEED $STATE_UNIT"
+            echo "Rate (mbit): $STATE_RATE"
+            echo "IFB device: ${STATE_IFB:-none}"
+            echo ""
+        else
+            warn "Ignoring invalid state file: $file"
+        fi
+    done
+    (( found == 1 )) || echo "No active limits found."
+    release_state_lock
+}
 
-[[ "${1:-}" == "--help" || "${1:-}" == "-h" ]] && usage && exit 0
+clear_interface_limits() {
+    local iface=$1 direction file ifb
+    validate_interface "$iface"
+    for direction in down up; do
+        file=$(state_file_for "$iface" "$direction")
+        if [[ -f "$file" ]] && load_state_file "$file"; then
+            ifb=$STATE_IFB
+            [[ "$direction" == "down" ]] && teardown_ifb "$ifb" || true
+            clear_state_for "$iface" "$direction"
+        fi
+    done
+    teardown_interface "$iface" || true
+}
 
-[[ "${STATUS:-0}" -eq 1 ]] || true
-check_dependencies
+clear_all_limits() {
+    local file iface direction
+    for file in "$STATE_DIR"/*.state; do
+        [[ -f "$file" ]] || continue
+        if load_state_file "$file"; then
+            iface=$STATE_INTERFACE; direction=$STATE_DIRECTION
+            [[ "$direction" == "down" ]] && teardown_ifb "$STATE_IFB" || true
+            clear_state_for "$iface" "$direction"
+            teardown_interface "$iface" || true
+        fi
+    done
+}
 
-DIRECTION=""
-UNIT=""
-SPEED=""
-INTERFACE=""
-CLEAR=0
-STATUS=0
-DEBUG=0
+apply_limit() {
+    local iface=$1 direction=$2 speed=$3 unit=$4 rate ifb=""
+    validate_interface "$iface"
+    validate_speed "$speed"
+    rate=$(convert_to_mbit "$speed" "$unit")
+    check_kernel_modules "$direction"
+    acquire_state_lock
+    SETUP_ACTIVE=1; SETUP_IFACE=$iface
 
-while [[ $# -gt 0 ]]; do
-    case "$1" in
-        --down)
-            [[ -n "$DIRECTION" ]] && die "Direction already specified (--down or --up)"
-            [[ -n "$SPEED" ]] && die "Speed must come after --mbit or --mbyte"
-            [[ -n "$UNIT" ]] && die "Unit already specified (--mbit or --mbyte)"
-            DIRECTION="down"
-            ;;
-        --up)
-            [[ -n "$DIRECTION" ]] && die "Direction already specified (--down or --up)"
-            [[ -n "$SPEED" ]] && die "Speed must come after --mbit or --mbyte"
-            [[ -n "$UNIT" ]] && die "Unit already specified (--mbit or --mbyte)"
-            DIRECTION="up"
-            ;;
-        --mbit)
-            [[ -n "$UNIT" ]] && die "Unit already specified (--mbit or --mbyte)"
-            [[ -z "$DIRECTION" ]] && die "Direction (--down or --up) must come before --mbit"
-            UNIT="mbit"
-            ;;
-        --mbyte)
-            [[ -n "$UNIT" ]] && die "Unit already specified (--mbit or --mbyte)"
-            [[ -z "$DIRECTION" ]] && die "Direction (--down or --up) must come before --mbyte"
-            UNIT="mbyte"
-            ;;
-        --interface)
-            [[ -z "${2:-}" ]] && die "Option --interface requires a value"
-            [[ "$2" == -* ]] && die "Option --interface requires a value"
-            INTERFACE="$2"
-            shift
-            ;;
-        --clear)
-            [[ -n "$DIRECTION" ]] && die "Cannot use --clear with --down or --up"
-            [[ -n "$UNIT" ]] && die "Cannot use --clear with --mbit or --mbyte"
-            [[ -n "$SPEED" ]] && die "Cannot use --clear with a speed value"
-            [[ "$STATUS" -eq 1 ]] && die "Cannot use --clear with --status"
-            CLEAR=1
-            ;;
-        --status)
-            [[ "$CLEAR" -eq 1 ]] && die "Cannot use --status with --clear"
-            [[ -n "$DIRECTION" ]] && die "Cannot use --status with --down or --up"
-            [[ -n "$UNIT" ]] && die "Cannot use --status with --mbit or --mbyte"
-            [[ -n "$SPEED" ]] && die "Cannot use --status with a speed value"
-            STATUS=1
-            ;;
-        --help|-h)
-            usage
-            ;;
-        --debug)
-            DEBUG=1
-            ;;
-        -*)
-            die "Unknown option: $1"
-            ;;
-        *)
-            [[ -n "$SPEED" ]] && die "Multiple speed values provided"
-            [[ -z "$UNIT" ]] && die "Speed must come after --mbit or --mbyte"
-            SPEED="$1"
-            ;;
-    esac
-    shift
-done
+    if [[ "$direction" == "down" ]]; then
+        local old_file
+        old_file=$(state_file_for "$iface" down)
+        if [[ -f "$old_file" ]] && load_state_file "$old_file"; then teardown_ifb "$STATE_IFB" || true; fi
+        ifb=$(allocate_ifb)
+        SETUP_IFB=$ifb
+        setup_download "$iface" "$ifb" "$rate"
+        save_state "$iface" down "$speed" "$unit" "$rate" "$ifb"
+    else
+        setup_upload "$iface" "$rate"
+        save_state "$iface" up "$speed" "$unit" "$rate" ""
+    fi
+    SETUP_ACTIVE=0
+    info "Limit set on $iface ($direction): $speed $unit ($rate mbit)"
+}
 
-if [[ "$STATUS" -eq 1 ]]; then
-    show_status
-    exit 0
-fi
+parse_and_run() {
+    local global_iface="" clear=0 status=0 current_dir="" current_unit="" current_speed="" current_iface=""
+    local -a dirs=() speeds=() units=() ifaces=()
+    finalize() {
+        [[ -z "$current_dir" ]] && return 0
+        [[ -n "$current_unit" && -n "$current_speed" ]] || die "Each limit needs a unit and speed" "$E_ARGS"
+        dirs+=("$current_dir"); speeds+=("$current_speed"); units+=("$current_unit"); ifaces+=("${current_iface:-$global_iface}")
+        current_dir=""; current_unit=""; current_speed=""; current_iface=""
+    }
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --down|--up)
+                finalize; current_dir=${1#--};;
+            --mbit|--mbyte)
+                [[ -n "$current_dir" && -z "$current_unit" ]] || die "Speed unit must follow --down or --up" "$E_ARGS"
+                current_unit=${1#--};;
+            --interface)
+                [[ -n "${2:-}" && "$2" != -* ]] || die "--interface requires a value" "$E_ARGS"
+                if [[ -n "$current_dir" ]]; then current_iface=$2; else global_iface=$2; fi
+                shift;;
+            --clear) [[ ${#dirs[@]} -eq 0 && -z "$current_dir" ]] || die "Cannot combine --clear with limits" "$E_ARGS"; clear=1;;
+            --status) [[ "$clear" -eq 0 && ${#dirs[@]} -eq 0 && -z "$current_dir" ]] || die "Cannot combine --status with another operation" "$E_ARGS"; status=1;;
+            --debug) DEBUG=1;;
+            --help|-h) usage; return 0;;
+            --) shift; break;;
+            -*) die "Unknown option: $1" "$E_ARGS";;
+            *) [[ -n "$current_unit" && -z "$current_speed" ]] || die "Unexpected argument: $1" "$E_ARGS"; current_speed=$1;;
+        esac
+        shift
+    done
+    finalize
+    [[ "$status" -eq 0 ]] || { check_dependencies; show_status; return 0; }
+    [[ "$clear" -eq 0 || ${#dirs[@]} -eq 0 ]] || die "Cannot combine --clear with limits" "$E_ARGS"
+    check_dependencies
+    acquire_state_lock
+    if (( clear == 1 )); then
+        if [[ -n "$global_iface" ]]; then clear_interface_limits "$global_iface"; else clear_all_limits; fi
+        info "Limits cleared."; return 0
+    fi
+    (( ${#dirs[@]} > 0 )) || { usage; return 0; }
+    release_state_lock
+    local i iface
+    for i in "${!dirs[@]}"; do
+        iface=${ifaces[$i]}
+        if [[ -z "$iface" ]]; then
+            if ! iface=$(get_interface); then
+                error "Could not auto-detect a network interface."
+                error "Available interfaces:"
+                show_available_interfaces >&2
+                error "Specify an interface with --interface <name>."
+                exit "$E_ARGS"
+            fi
+        fi
+        apply_limit "$iface" "${dirs[$i]}" "${speeds[$i]}" "${units[$i]}"
+    done
+}
 
-if [[ -z "$INTERFACE" ]]; then
-    INTERFACE=$(get_interface) || die "Failed to detect network interface"
-fi
-
-[[ -n "$INTERFACE" ]] || die "No network interface found"
-validate_interface "$INTERFACE"
-
-if [[ "$CLEAR" -eq 1 ]]; then
-    clear_limits "$INTERFACE"
-    exit 0
-fi
-
-if [[ -z "$DIRECTION" ]] || [[ -z "$UNIT" ]] || [[ -z "$SPEED" ]]; then
-    usage
-fi
-
-validate_speed "$SPEED"
-
-if [[ "$DIRECTION" == "down" ]]; then
-    set_download_limit "$INTERFACE" "$SPEED" "$UNIT"
-else
-    set_upload_limit "$INTERFACE" "$SPEED" "$UNIT"
-fi
+parse_and_run "$@"
