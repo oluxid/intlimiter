@@ -60,6 +60,9 @@ check_dependencies() {
         command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
     done
     (( ${#missing[@]} == 0 )) || die "Missing required commands: ${missing[*]}" "$E_DEPS"
+    if (( EUID != 0 )) && ! sudo -n true 2>/dev/null; then
+        die "intlimiter requires root privileges or passwordless sudo for traffic-control operations" "$E_PERM"
+    fi
 }
 
 check_kernel_modules() {
@@ -98,6 +101,7 @@ validate_speed() {
     local speed=$1
     [[ "$speed" =~ ^(0|[1-9][0-9]*)(\.[0-9]+)?$ ]] || die "Speed must be a positive decimal without leading zeros" "$E_ARGS"
     awk -v value="$speed" 'BEGIN { exit !(value > 0) }' || die "Speed must be greater than zero" "$E_ARGS"
+    awk -v value="$speed" 'BEGIN { exit !(value <= 1000000) }' || die "Speed exceeds the maximum supported rate of 1000000 mbit" "$E_ARGS"
 }
 
 validate_interface() {
@@ -126,11 +130,17 @@ get_route_interface() {
 get_interface() {
     local iface
     iface=$(get_route_interface -4)
-    [[ -n "$iface" ]] && { validate_interface "$iface"; echo "$iface"; return 0; }
+    if [[ -n "$iface" ]] && ip link show "$iface" >/dev/null 2>&1; then
+        echo "$iface"; return 0
+    fi
     iface=$(get_route_interface -6)
-    [[ -n "$iface" ]] && { validate_interface "$iface"; echo "$iface"; return 0; }
+    if [[ -n "$iface" ]] && ip link show "$iface" >/dev/null 2>&1; then
+        echo "$iface"; return 0
+    fi
     iface=$(ip -brief link show up 2>/dev/null | awk '$1 != "lo" {print $1; exit}')
-    [[ -n "$iface" ]] && { validate_interface "$iface"; echo "$iface"; return 0; }
+    if [[ -n "$iface" ]] && ip link show "$iface" >/dev/null 2>&1; then
+        echo "$iface"; return 0
+    fi
     return 1
 }
 
@@ -316,6 +326,10 @@ show_status() {
             echo "Speed: $STATE_SPEED $STATE_UNIT"
             echo "Rate (mbit): $STATE_RATE"
             echo "IFB device: ${STATE_IFB:-none}"
+            echo "Applied qdisc: $(get_qdisc_line "$STATE_INTERFACE")"
+            if [[ "$STATE_DIRECTION" == "down" && -n "$STATE_IFB" ]]; then
+                echo "IFB qdisc: $(get_qdisc_line "$STATE_IFB")"
+            fi
             echo ""
         else
             warn "Ignoring invalid state file: $file"
@@ -326,17 +340,18 @@ show_status() {
 }
 
 clear_interface_limits() {
-    local iface=$1 direction file ifb
+    local iface=$1 direction file ifb found=0
     validate_interface "$iface"
     for direction in down up; do
         file=$(state_file_for "$iface" "$direction")
         if [[ -f "$file" ]] && load_state_file "$file"; then
+            found=1
             ifb=$STATE_IFB
             [[ "$direction" == "down" ]] && teardown_ifb "$ifb" || true
             clear_state_for "$iface" "$direction"
         fi
     done
-    teardown_interface "$iface" || true
+    (( found == 1 )) && teardown_interface "$iface" || true
 }
 
 clear_all_limits() {
