@@ -297,7 +297,7 @@ load_state_file() {
         (-z "$STATE_OWNER" || "$STATE_OWNER" == "$INTLIMITER_STATE_OWNER") &&
         (-z "$STATE_FILTER_PARENT" || "$STATE_FILTER_PARENT" =~ ^(ffff:|ffff:fff2|ffff:fff3)$) &&
         (-z "$STATE_FILTER_PREF" || "$STATE_FILTER_PREF" =~ ^[1-9][0-9]{0,4}$) &&
-        (-z "$STATE_FILTER_HANDLE" || "$STATE_FILTER_HANDLE" =~ ^[[:xdigit:]]{1,3}:[[:xdigit:]]{1,2}:[[:xdigit:]]{1,3}$) &&
+        (-z "$STATE_FILTER_HANDLE" || "$STATE_FILTER_HANDLE" =~ ^800::[[:xdigit:]]{1,3}$) &&
         (-z "$STATE_INGRESS_QDISC_CREATED" || "$STATE_INGRESS_QDISC_CREATED" =~ ^[01]$) ]] || return 1
     [[ -z "$STATE_FILTER_PREF" ]] || ((STATE_FILTER_PREF <= 65535))
 }
@@ -401,7 +401,7 @@ new_filter_handle() {
     # tc u32's default root table is 0x800:0. A random htid points at
     # a hash table that does not exist and is rejected by the kernel.
     node=$((RANDOM % 4095 + 1))
-    printf '800:0:%x\n' "$node"
+    printf '800::%x\n' "$node"
 }
 
 teardown_ifb() {
