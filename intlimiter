@@ -67,7 +67,7 @@ cleanup_on_exit() {
             warn "Leaving IFB device $SETUP_IFB in place because filter cleanup failed"
         fi
         if [[ -n "$SETUP_IFACE" && -n "$SETUP_DIRECTION" && "$SETUP_EXISTING_STATE" -eq 0 ]]; then
-            rm -f "$(state_file_for "$SETUP_IFACE" "$SETUP_DIRECTION")" 2>/dev/null || true
+            rm -f "$(state_file_for "$SETUP_IFACE" "$SETUP_DIRECTION")" 2> /dev/null || true
         fi
     fi
     release_state_lock
@@ -80,15 +80,15 @@ trap 'exit 129' HUP
 
 acquire_state_lock() {
     [[ "${INTLIMITER_STATE_LOCK:-1}" == "0" ]] && return 0
-    mkdir -p "$(dirname "$LOCK_FILE")" 2>/dev/null || die "Cannot create lock directory" "$E_STATE"
-    exec 9>"$LOCK_FILE" || die "Cannot open state lock: $LOCK_FILE" "$E_STATE"
+    mkdir -p "$(dirname "$LOCK_FILE")" 2> /dev/null || die "Cannot create lock directory" "$E_STATE"
+    exec 9> "$LOCK_FILE" || die "Cannot open state lock: $LOCK_FILE" "$E_STATE"
     flock -n 9 || die "Another intlimiter operation is in progress" "$E_STATE"
     LOCK_HELD=1
 }
 
 release_state_lock() {
     if ((LOCK_HELD == 1)); then
-        flock -u 9 2>/dev/null || true
+        flock -u 9 2> /dev/null || true
         exec 9>&- || true
         LOCK_HELD=0
     fi
@@ -97,10 +97,10 @@ release_state_lock() {
 check_dependencies() {
     local missing=() cmd
     for cmd in ip tc sudo modprobe flock awk sort grep; do
-        command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
+        command -v "$cmd" > /dev/null 2>&1 || missing+=("$cmd")
     done
     ((${#missing[@]} == 0)) || die "Missing required commands: ${missing[*]}" "$E_DEPS"
-    if ((EUID != 0)) && ! sudo -n true 2>/dev/null; then
+    if ((EUID != 0)) && ! sudo -n true 2> /dev/null; then
         die "intlimiter requires root privileges or passwordless sudo for traffic-control operations" "$E_PERM"
     fi
 }
@@ -109,16 +109,16 @@ check_kernel_modules() {
     local modules=("sch_htb" "cls_u32") mod
     [[ "${1:-}" == "down" ]] && modules+=("ifb" "sch_ingress" "act_mirred")
     for mod in "${modules[@]}"; do
-        if ! grep -Eq "^${mod//-/_}([[:space:]]|$)" /proc/modules 2>/dev/null; then
-            sudo modprobe "$mod" 2>/dev/null ||
-                sudo modprobe -n "$mod" 2>/dev/null ||
+        if ! grep -Eq "^${mod//-/_}([[:space:]]|$)" /proc/modules 2> /dev/null; then
+            sudo modprobe "$mod" 2> /dev/null ||
+                sudo modprobe -n "$mod" 2> /dev/null ||
                 die "Required kernel module '$mod' is unavailable; load it or enable it in the kernel" "$E_DEPS"
         fi
     done
 }
 
 usage() {
-    cat <<'USAGE'
+    cat << 'USAGE'
 Usage:
   intlimiter --down|--up --mbit|--mbyte <number> [--interface <iface>] ...
   intlimiter --clear [--interface <iface>]
@@ -164,12 +164,12 @@ validate_speed() {
 validate_interface() {
     local iface=$1
     [[ "$iface" =~ ^[a-zA-Z0-9._-]+$ ]] || die "Invalid interface name '$iface'" "$E_ARGS"
-    ip link show "$iface" >/dev/null 2>&1 || die "Interface '$iface' does not exist" "$E_ARGS"
+    ip link show "$iface" > /dev/null 2>&1 || die "Interface '$iface' does not exist" "$E_ARGS"
 }
 
 get_route_interface() {
     local family=$1
-    ip "$family" route show default 2>/dev/null | awk '
+    ip "$family" route show default 2> /dev/null | awk '
         {
             dev = ""; metric = 0
             for (i = 1; i <= NF; i++) {
@@ -187,22 +187,22 @@ get_route_interface() {
 get_interface() {
     local iface
     iface=$(get_route_interface -4)
-    if [[ -n "$iface" ]] && ip link show "$iface" >/dev/null 2>&1; then
+    if [[ -n "$iface" ]] && ip link show "$iface" > /dev/null 2>&1; then
         echo "$iface"; return 0
     fi
     iface=$(get_route_interface -6)
-    if [[ -n "$iface" ]] && ip link show "$iface" >/dev/null 2>&1; then
+    if [[ -n "$iface" ]] && ip link show "$iface" > /dev/null 2>&1; then
         echo "$iface"; return 0
     fi
-    iface=$(ip -brief link show up 2>/dev/null | awk '$1 != "lo" {print $1; exit}')
-    if [[ -n "$iface" ]] && ip link show "$iface" >/dev/null 2>&1; then
+    iface=$(ip -brief link show up 2> /dev/null | awk '$1 != "lo" {print $1; exit}')
+    if [[ -n "$iface" ]] && ip link show "$iface" > /dev/null 2>&1; then
         echo "$iface"; return 0
     fi
     return 1
 }
 
 show_available_interfaces() {
-    ip -brief link show up 2>/dev/null | awk '$1 != "lo" {print "  " $1 " (" $2 ")"}'
+    ip -brief link show up 2> /dev/null | awk '$1 != "lo" {print "  " $1 " (" $2 ")"}'
 }
 
 convert_to_mbit() {
@@ -242,7 +242,7 @@ save_state() {
         printf 'FILTER_PREF=%s\n' "$filter_pref"
         printf 'FILTER_HANDLE=%s\n' "$filter_handle"
         printf 'INGRESS_QDISC_CREATED=%s\n' "$ingress_qdisc_created"
-    } >"$tmp" || die "Cannot write state file: $file" "$E_STATE"
+    } > "$tmp" || die "Cannot write state file: $file" "$E_STATE"
     mv -f "$tmp" "$file" || die "Cannot commit state file: $file" "$E_STATE"
 }
 
@@ -282,7 +282,7 @@ load_state_file() {
             "") ;;
             *) return 1 ;;
         esac
-    done <"$file"
+    done < "$file"
     if [[ "$STATE_OWNER" == "$INTLIMITER_STATE_OWNER" && "$STATE_DIRECTION" == "down" ]]; then
         STATE_FILTER_PARENT=${STATE_FILTER_PARENT:-ffff:}
         STATE_FILTER_PREF=${STATE_FILTER_PREF:-$INTLIMITER_FILTER_PREF}
@@ -347,7 +347,7 @@ filter_identity_status() {
             }
         }
         END {if (owned) exit 0; if (foreign_redirect || unknown) exit 2; exit 1}
-    ' <<<"$filters"; then
+    ' <<< "$filters"; then
         return 0
     else
         status=$?
@@ -393,7 +393,7 @@ filter_pref_is_exclusive() {
             if (current_pref == pref && current_handle != handle) conflict = 1
         }
         END {exit conflict}
-    ' <<<"$filters"
+    ' <<< "$filters"
 }
 
 new_filter_handle() {
@@ -407,9 +407,9 @@ new_filter_handle() {
 teardown_ifb() {
     local ifb_dev=${1:-} errors=()
     [[ -z "$ifb_dev" ]] && return 0
-    if ! ip link show "$ifb_dev" >/dev/null 2>&1; then return 0; fi
-    sudo ip link set "$ifb_dev" down >/dev/null 2>&1 || errors+=("could not bring down $ifb_dev")
-    sudo ip link del "$ifb_dev" type ifb >/dev/null 2>&1 || errors+=("could not delete $ifb_dev")
+    if ! ip link show "$ifb_dev" > /dev/null 2>&1; then return 0; fi
+    sudo ip link set "$ifb_dev" down > /dev/null 2>&1 || errors+=("could not bring down $ifb_dev")
+    sudo ip link del "$ifb_dev" type ifb > /dev/null 2>&1 || errors+=("could not delete $ifb_dev")
     if ((${#errors[@]} > 0)); then
         warn "IFB teardown failed: ${errors[*]}"
         return 1
@@ -423,7 +423,7 @@ teardown_owned_interface_qdisc() {
             warn "Cannot inspect traffic-control configuration on $iface: $qdiscs"
             return 1
         fi
-        root=$(awk '$4 == "root" {print; exit}' <<<"$qdiscs")
+        root=$(awk '$4 == "root" {print; exit}' <<< "$qdiscs")
         [[ -z "$root" ]] && return 0
         if [[ "$root" != "qdisc htb $INTLIMITER_QDISC_HANDLE root"* ]]; then
             warn "Leaving unmanaged root qdisc on $iface untouched: $root"
@@ -446,7 +446,7 @@ teardown_owned_interface_qdisc() {
                 warn "Cannot inspect ingress qdisc on $iface: $qdiscs"
                 return 1
             fi
-            if grep -Eq '^qdisc ingress ffff: ' <<<"$qdiscs"; then
+            if grep -Eq '^qdisc ingress ffff: ' <<< "$qdiscs"; then
                 if ! filters=$(sudo tc filter show dev "$iface" parent "$parent" 2>&1); then
                     warn "Cannot inspect remaining ingress filters on $iface: $filters"
                     return 1
@@ -466,7 +466,7 @@ allocate_ifb() {
     local i name
     for i in $(seq 0 255); do
         name="ifb$i"
-        if ! ip link show "$name" >/dev/null 2>&1; then
+        if ! ip link show "$name" > /dev/null 2>&1; then
             echo "$name"; return 0
         fi
     done
@@ -475,8 +475,8 @@ allocate_ifb() {
 
 setup_ifb() {
     local ifb_dev=$1
-    sudo modprobe ifb numifbs=256 >/dev/null 2>&1 || sudo modprobe ifb >/dev/null 2>&1 || die "Failed to load the ifb kernel module" "$E_DEPS"
-    if ip link show "$ifb_dev" >/dev/null 2>&1; then
+    sudo modprobe ifb numifbs=256 > /dev/null 2>&1 || sudo modprobe ifb > /dev/null 2>&1 || die "Failed to load the ifb kernel module" "$E_DEPS"
+    if ip link show "$ifb_dev" > /dev/null 2>&1; then
         die "IFB device '$ifb_dev' appeared during allocation; refusing to modify it" "$E_TC"
     fi
     sudo ip link add "$ifb_dev" type ifb || die "Failed to create $ifb_dev" "$E_TC"
@@ -497,7 +497,7 @@ ensure_root_htb() {
     fi
     qdiscs=$(sudo tc qdisc show dev "$iface" 2>&1) ||
         die "Cannot inspect traffic-control configuration on $iface: $qdiscs" "$E_TC"
-    root=$(awk '$4 == "root" {print; exit}' <<<"$qdiscs")
+    root=$(awk '$4 == "root" {print; exit}' <<< "$qdiscs")
     if [[ -n "$root" ]]; then
         if ((owned == 1)) && [[ "$root" == "qdisc htb $INTLIMITER_QDISC_HANDLE root"* ]]; then
             return 0
@@ -516,9 +516,9 @@ allocate_filter_pref() {
     fi
     filters=$(sudo tc filter show dev "$iface" parent "$parent" 2>&1) ||
         die "Cannot inspect ingress filters on $iface: $filters" "$E_TC"
-    used=$(awk '$1 == "filter" {for (i = 1; i <= NF; i++) if ($i == "pref") print $(i + 1)}' <<<"$filters")
+    used=$(awk '$1 == "filter" {for (i = 1; i <= NF; i++) if ($i == "pref") print $(i + 1)}' <<< "$filters")
     for ((candidate = INTLIMITER_FILTER_PREF; candidate <= 65535; candidate++)); do
-        if ! grep -Fxq "$candidate" <<<"$used"; then
+        if ! grep -Fxq "$candidate" <<< "$used"; then
             echo "$candidate"
             return 0
         fi
@@ -540,10 +540,10 @@ ensure_ingress_qdisc() {
     fi
     qdiscs=$(sudo tc qdisc show dev "$iface" 2>&1) ||
         die "Cannot inspect traffic-control configuration on $iface: $qdiscs" "$E_TC"
-    if grep -Eq '^qdisc clsact ' <<<"$qdiscs"; then
+    if grep -Eq '^qdisc clsact ' <<< "$qdiscs"; then
         SETUP_FILTER_PARENT="ffff:fff2"
         SETUP_INGRESS_QDISC_CREATED=0
-    elif grep -Eq '^qdisc ingress ffff: ' <<<"$qdiscs"; then
+    elif grep -Eq '^qdisc ingress ffff: ' <<< "$qdiscs"; then
         SETUP_FILTER_PARENT="ffff:"
         SETUP_INGRESS_QDISC_CREATED=0
         if [[ -f "$file" && "$STATE_FILTER_PARENT" == "ffff:" && "$STATE_INGRESS_QDISC_CREATED" == "1" ]]; then
