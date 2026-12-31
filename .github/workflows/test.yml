@@ -23,7 +23,10 @@ jobs:
       - name: Install ShellCheck and shfmt
         run: |
           sudo apt-get update
-          sudo apt-get install --yes jq shellcheck shfmt
+          sudo apt-get install --yes jq shellcheck
+          curl -fsSL https://github.com/mvdan/sh/releases/download/v3.15.0/shfmt_v3.15.0_linux_amd64 -o /tmp/shfmt
+          sudo install -m 0755 /tmp/shfmt /usr/local/bin/shfmt
+          shfmt --version
 
       - name: Verify script syntax
         run: |
@@ -35,7 +38,7 @@ jobs:
         run: shellcheck intlimiter intlimiter-update install.sh tests/test-qdisc-ownership.sh tests/test-updates.sh
 
       - name: Verify shfmt formatting
-        run: shfmt -d -i 4 -ci intlimiter intlimiter-update install.sh tests/test-qdisc-ownership.sh tests/test-updates.sh
+        run: shfmt -d -i 4 -ci -sr intlimiter intlimiter-update install.sh tests/test-qdisc-ownership.sh tests/test-updates.sh
 
       - name: Test qdisc ownership and cleanup
         run: bash tests/test-qdisc-ownership.sh
