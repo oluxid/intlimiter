@@ -102,7 +102,7 @@ case "$cmd" in
                 [[ ! -f "$filter_state" ]] || awk -F'|' -v parent="$parent" '$1 == parent {print $5}' "$filter_state"
                 ;;
             add)
-                if [[ ! "$handle" =~ ^800::[1-9a-f][0-9a-f]{0,2}$ ]]; then
+                if [[ ! "$handle" =~ ^800:[1-9a-f][0-9a-f]?:[1-9a-f][0-9a-f]{0,2}$ ]]; then
                     echo "invalid u32 handle for the default root hash table: $handle" >&2
                     exit 1
                 fi
