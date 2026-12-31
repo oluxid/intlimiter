@@ -1,0 +1,427 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+readonly INTLIMITER_UPDATE_VERSION="1.2.0"
+readonly INTLIMITER_UPDATE_MARKER="intlimiter-helper-v1"
+readonly API_URL="https://api.github.com/repos/oluxid/intlimiter/releases/latest"
+readonly RELEASE_URL_BASE="https://github.com/oluxid/intlimiter/releases/download"
+
+readonly E_GENERAL=1
+readonly E_ARGS=2
+readonly E_DEPS=3
+readonly E_PERM=4
+readonly E_RELEASE=5
+readonly E_VERIFY=6
+readonly E_INSTALL=7
+
+TEMP_DIR=""
+PAIR_STAGE=""
+PAIR_CHANGING=0
+CLI_CHANGED=0
+HELPER_CHANGED=0
+CLI_EXISTED=0
+HELPER_EXISTED=0
+CLI_VERSION=""
+RELEASE_VERSION=""
+RELEASE_TAG=""
+INSTALL_DIR="${INTLIMITER_INSTALL_DIR:-/usr/local/bin}"
+
+error() { printf 'Error: %s\n' "$*" >&2; }
+info() { printf '%s\n' "$*"; }
+
+die() {
+    local message=$1 code=${2:-$E_GENERAL}
+    error "$message"
+    exit "$code"
+}
+
+cleanup_on_exit() {
+    local rc=$? rollback_failed=0 preserve_stage=0
+    if ((PAIR_CHANGING == 1)) && ((rc != 0)); then
+        restore_pair || rollback_failed=1
+        if ((rollback_failed == 1)); then
+            error "Could not fully restore the previous intlimiter executable/helper pair"
+            error "Staging backups were retained at: $PAIR_STAGE"
+            preserve_stage=1
+            rc=$E_INSTALL
+        fi
+    fi
+    if ((preserve_stage == 0)) && [[ -n "$PAIR_STAGE" && -d "$PAIR_STAGE" ]]; then
+        rm -rf -- "$PAIR_STAGE" || {
+            error "Could not clean temporary installation directory: $PAIR_STAGE"
+            ((rc != 0)) || rc=$E_INSTALL
+        }
+    fi
+    if [[ -n "$TEMP_DIR" && -d "$TEMP_DIR" ]]; then
+        rm -rf -- "$TEMP_DIR" || {
+            error "Could not clean temporary download directory: $TEMP_DIR"
+            ((rc != 0)) || rc=$E_GENERAL
+        }
+    fi
+    return "$rc"
+}
+
+version_is_valid() {
+    local component
+    local -a components=()
+    [[ "$1" =~ ^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ ]] || return 1
+    IFS=. read -r -a components <<< "$1"
+    for component in "${components[@]}"; do
+        ((10#$component <= 999999999)) || return 1
+    done
+}
+
+version_compare() {
+    local left_version=$1 right_version=$2 index
+    local -a left_parts=() right_parts=()
+    version_is_valid "$left_version" && version_is_valid "$right_version" || return 1
+    IFS=. read -r -a left_parts <<< "$left_version"
+    IFS=. read -r -a right_parts <<< "$right_version"
+    for index in 0 1 2; do
+        if ((10#${left_parts[$index]} < 10#${right_parts[$index]})); then
+            printf '%s\n' -1
+            return 0
+        elif ((10#${left_parts[$index]} > 10#${right_parts[$index]})); then
+            printf '%s\n' 1
+            return 0
+        fi
+    done
+    printf '%s\n' 0
+}
+
+check_dependencies() {
+    local missing=() command_name
+    for command_name in curl jq sha256sum flock install mktemp cp mv rm grep; do
+        command -v "$command_name" > /dev/null 2>&1 || missing+=("$command_name")
+    done
+    ((${#missing[@]} == 0)) || die "Missing required commands: ${missing[*]}" "$E_DEPS"
+}
+
+require_root() {
+    ((EUID == 0)) || die "Installation requires root privileges; run with sudo" "$E_PERM"
+}
+
+ensure_install_dir() {
+    [[ ! -L "$INSTALL_DIR" ]] || die "Installation directory must not be a symlink: $INSTALL_DIR" "$E_INSTALL"
+    if [[ -e "$INSTALL_DIR" && ! -d "$INSTALL_DIR" ]]; then
+        die "Installation path is not a directory: $INSTALL_DIR" "$E_INSTALL"
+    fi
+    if [[ ! -d "$INSTALL_DIR" ]]; then
+        install -d -m 0755 -- "$INSTALL_DIR" ||
+            die "Could not create installation directory: $INSTALL_DIR" "$E_INSTALL"
+    fi
+}
+
+start_temp_dir() {
+    TEMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/intlimiter-update.XXXXXXXX") ||
+        die "Could not create a private temporary directory" "$E_GENERAL"
+}
+
+fetch_release_metadata() {
+    local metadata_file
+    [[ -n "$TEMP_DIR" ]] || start_temp_dir
+    metadata_file="$TEMP_DIR/release.json"
+    if ! curl --fail --silent --show-error --location --connect-timeout 15 --max-time 120 \
+        --proto '=https' --proto-redir '=https' \
+        --tlsv1.2 --header 'Accept: application/vnd.github+json' \
+        --header 'X-GitHub-Api-Version: 2022-11-28' --output "$metadata_file" "$API_URL"; then
+        die "Could not retrieve the latest stable GitHub Release from $API_URL" "$E_RELEASE"
+    fi
+    if ! jq -e '
+        type == "object" and
+        .draft == false and
+        .prerelease == false and
+        (.tag_name | type == "string") and
+        (.assets | type == "array")
+    ' "$metadata_file" > /dev/null; then
+        die "GitHub returned invalid, draft, or prerelease metadata instead of a stable release" "$E_RELEASE"
+    fi
+
+    RELEASE_TAG=$(jq -r '.tag_name' "$metadata_file")
+    [[ "$RELEASE_TAG" =~ ^[vV](0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ ]] ||
+        die "Latest stable release has an invalid version tag: $RELEASE_TAG" "$E_RELEASE"
+    RELEASE_VERSION=${RELEASE_TAG:1}
+    version_is_valid "$RELEASE_VERSION" ||
+        die "Latest stable release has an invalid version: $RELEASE_VERSION" "$E_RELEASE"
+
+    if ! jq -e --arg tag "$RELEASE_TAG" '
+        (.assets | length == 3) and
+        ([.assets[].name] | sort == ["SHA256SUMS", "intlimiter", "intlimiter-update"]) and
+        all(.assets[];
+            .state == "uploaded" and
+            (.name as $name |
+                .browser_download_url ==
+                ("https://github.com/oluxid/intlimiter/releases/download/" + $tag + "/" + $name))
+        )
+    ' "$metadata_file" > /dev/null; then
+        die "Release $RELEASE_TAG has missing, duplicate, unexpected, or invalid assets" "$E_RELEASE"
+    fi
+}
+
+download_asset() {
+    local name=$1
+    local url="$RELEASE_URL_BASE/$RELEASE_TAG/$name"
+    if ! curl --fail --silent --show-error --location --connect-timeout 15 --max-time 120 \
+        --proto '=https' --proto-redir '=https' \
+        --tlsv1.2 --output "$TEMP_DIR/$name" "$url"; then
+        die "Could not download release asset '$name' from $url" "$E_RELEASE"
+    fi
+    [[ -f "$TEMP_DIR/$name" && ! -L "$TEMP_DIR/$name" ]] ||
+        die "Downloaded asset '$name' is not a regular file" "$E_RELEASE"
+}
+
+script_version_from_file() {
+    local file=$1 expected_key=$2 line value="" count=0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        case "$line" in
+            "readonly $expected_key="*)
+                value=${line#"readonly $expected_key="}
+                value=${value#\"}
+                value=${value%\"}
+                ((count += 1))
+                ;;
+        esac
+    done < "$file"
+    ((count == 1)) || return 1
+    version_is_valid "$value" || return 1
+    printf '%s\n' "$value"
+}
+
+fetch_and_verify_assets() {
+    local manifest="$TEMP_DIR/SHA256SUMS" line name hash
+    download_asset intlimiter
+    download_asset intlimiter-update
+    download_asset SHA256SUMS
+
+    local -a lines=()
+    mapfile -t lines < "$manifest"
+    ((${#lines[@]} == 2)) ||
+        die "Checksum manifest must contain exactly the two expected asset entries" "$E_VERIFY"
+    local found_cli=0 found_helper=0
+    for line in "${lines[@]}"; do
+        [[ "$line" =~ ^([[:xdigit:]]{64})\ \ (intlimiter|intlimiter-update)$ ]] ||
+            die "Checksum manifest contains a malformed or unexpected entry" "$E_VERIFY"
+        hash=${BASH_REMATCH[1]}
+        name=${BASH_REMATCH[2]}
+        [[ "$hash" == "${hash,,}" ]] ||
+            die "Checksum manifest must use lowercase SHA-256 values" "$E_VERIFY"
+        case "$name" in
+            intlimiter)
+                ((found_cli == 0)) || die "Checksum manifest contains duplicate intlimiter entries" "$E_VERIFY"
+                found_cli=1
+                ;;
+            intlimiter-update)
+                ((found_helper == 0)) || die "Checksum manifest contains duplicate helper entries" "$E_VERIFY"
+                found_helper=1
+                ;;
+        esac
+    done
+    ((found_cli == 1 && found_helper == 1)) ||
+        die "Checksum manifest does not cover both expected release assets" "$E_VERIFY"
+    if ! (cd "$TEMP_DIR" && sha256sum --check --strict --status SHA256SUMS); then
+        die "SHA-256 verification failed for release $RELEASE_TAG" "$E_VERIFY"
+    fi
+
+    local executable_version helper_version
+    executable_version=$(script_version_from_file "$TEMP_DIR/intlimiter" INTLIMITER_VERSION) ||
+        die "Release executable has no valid embedded version" "$E_VERIFY"
+    helper_version=$(script_version_from_file "$TEMP_DIR/intlimiter-update" INTLIMITER_UPDATE_VERSION) ||
+        die "Release helper has no valid embedded version" "$E_VERIFY"
+    [[ "$executable_version" == "$RELEASE_VERSION" && "$helper_version" == "$RELEASE_VERSION" ]] ||
+        die "Release assets do not match tag $RELEASE_TAG" "$E_VERIFY"
+}
+
+validate_destination() {
+    local file=$1 kind=$2
+    [[ ! -L "$file" ]] || die "Refusing to overwrite symlink: $file" "$E_INSTALL"
+    [[ ! -e "$file" ]] && return 0
+    [[ -f "$file" ]] || die "Refusing to overwrite non-file: $file" "$E_INSTALL"
+    if [[ "$kind" == "cli" ]]; then
+        if ! grep -Fqx 'readonly INTLIMITER_STATE_OWNER="intlimiter-v1"' "$file" &&
+            ! grep -Fqx '# intlimiter-managed' "$file"; then
+            die "Refusing to overwrite unrelated file: $file" "$E_INSTALL"
+        fi
+    elif ! grep -Fqx "readonly INTLIMITER_UPDATE_MARKER=\"$INTLIMITER_UPDATE_MARKER\"" "$file"; then
+        die "Refusing to overwrite unrelated file: $file" "$E_INSTALL"
+    fi
+}
+
+restore_one() {
+    local destination=$1 backup=$2 existed=$3 changed=$4
+    ((changed == 1)) || return 0
+    if ((existed == 1)); then
+        mv -f -- "$backup" "$destination"
+    else
+        rm -f -- "$destination"
+    fi
+}
+
+restore_pair() {
+    local result=0
+    restore_one "$INSTALL_DIR/intlimiter" "$PAIR_STAGE/backup-intlimiter" "$CLI_EXISTED" "$CLI_CHANGED" ||
+        result=1
+    restore_one "$INSTALL_DIR/intlimiter-update" "$PAIR_STAGE/backup-intlimiter-update" "$HELPER_EXISTED" "$HELPER_CHANGED" ||
+        result=1
+    if ((result == 0)); then
+        PAIR_CHANGING=0
+    fi
+    return "$result"
+}
+
+install_verified_pair() {
+    local cli_path="$INSTALL_DIR/intlimiter" helper_path="$INSTALL_DIR/intlimiter-update"
+    [[ -d "$INSTALL_DIR" && ! -L "$INSTALL_DIR" ]] ||
+        die "Installation directory must exist and must not be a symlink: $INSTALL_DIR" "$E_INSTALL"
+    validate_destination "$cli_path" cli
+    validate_destination "$helper_path" helper
+
+    PAIR_STAGE=$(mktemp -d "$INSTALL_DIR/.intlimiter-update.XXXXXXXX") ||
+        die "Could not create a private staging directory in $INSTALL_DIR" "$E_INSTALL"
+    CLI_EXISTED=0
+    HELPER_EXISTED=0
+    CLI_CHANGED=0
+    HELPER_CHANGED=0
+    if [[ -e "$cli_path" ]]; then
+        cp -p -- "$cli_path" "$PAIR_STAGE/backup-intlimiter" ||
+            die "Could not preserve the existing executable before update" "$E_INSTALL"
+        CLI_EXISTED=1
+    fi
+    if [[ -e "$helper_path" ]]; then
+        cp -p -- "$helper_path" "$PAIR_STAGE/backup-intlimiter-update" ||
+            die "Could not preserve the existing update helper before update" "$E_INSTALL"
+        HELPER_EXISTED=1
+    fi
+    install -m 0755 -- "$TEMP_DIR/intlimiter" "$PAIR_STAGE/new-intlimiter" ||
+        die "Could not stage the verified intlimiter executable" "$E_INSTALL"
+    install -m 0755 -- "$TEMP_DIR/intlimiter-update" "$PAIR_STAGE/new-intlimiter-update" ||
+        die "Could not stage the verified intlimiter-update helper" "$E_INSTALL"
+
+    PAIR_CHANGING=1
+    CLI_CHANGED=1
+    mv -f -- "$PAIR_STAGE/new-intlimiter" "$cli_path" ||
+        die "Could not replace $cli_path" "$E_INSTALL"
+    HELPER_CHANGED=1
+    mv -f -- "$PAIR_STAGE/new-intlimiter-update" "$helper_path" ||
+        die "Could not replace $helper_path" "$E_INSTALL"
+    PAIR_CHANGING=0
+}
+
+acquire_install_lock() {
+    if [[ ! -d /run/lock ]]; then
+        [[ ! -e /run/lock && ! -L /run/lock ]] ||
+            die "Update lock path is not a directory: /run/lock" "$E_INSTALL"
+        install -d -m 0755 /run/lock ||
+            die "Could not prepare the update lock directory /run/lock" "$E_INSTALL"
+    fi
+    exec 9> /run/lock/intlimiter-update.lock ||
+        die "Could not open the intlimiter update lock" "$E_INSTALL"
+    flock -n 9 || die "Another intlimiter update is already in progress" "$E_INSTALL"
+}
+
+read_installed_version() {
+    local file=$1
+    script_version_from_file "$file" INTLIMITER_VERSION
+}
+
+check_installed_release() {
+    local cli_path="$INSTALL_DIR/intlimiter"
+    local helper_path="$INSTALL_DIR/intlimiter-update"
+    local installed_version installed_helper_version comparison
+    [[ -f "$cli_path" ]] || return 1
+    installed_version=$(read_installed_version "$cli_path") || return 1
+    comparison=$(version_compare "$RELEASE_VERSION" "$installed_version") ||
+        die "Could not compare installed and released versions" "$E_RELEASE"
+    if ((comparison < 0)); then
+        info "Installed intlimiter $installed_version is newer than the latest stable release $RELEASE_VERSION"
+        return 0
+    fi
+    ((comparison == 0)) || return 1
+    [[ -f "$helper_path" ]] || return 1
+    installed_helper_version=$(script_version_from_file "$helper_path" INTLIMITER_UPDATE_VERSION) || return 1
+    if [[ "$installed_helper_version" == "$RELEASE_VERSION" ]]; then
+        info "intlimiter $installed_version is already up to date"
+        return 0
+    fi
+    return 1
+}
+
+perform_install() {
+    require_root
+    check_dependencies
+    ensure_install_dir
+    validate_destination "$INSTALL_DIR/intlimiter" cli
+    validate_destination "$INSTALL_DIR/intlimiter-update" helper
+    acquire_install_lock
+    fetch_release_metadata
+    check_installed_release && return 0
+    fetch_and_verify_assets
+    install_verified_pair
+    info "Installed intlimiter version $RELEASE_VERSION"
+}
+
+perform_update() {
+    local comparison helper_path current_version
+    CLI_VERSION=$1
+    version_is_valid "$CLI_VERSION" || die "Invalid installed CLI version: $CLI_VERSION" "$E_ARGS"
+    [[ "$CLI_VERSION" == "$INTLIMITER_UPDATE_VERSION" ]] ||
+        die "Installed CLI version $CLI_VERSION is incompatible with update helper version $INTLIMITER_UPDATE_VERSION" "$E_GENERAL"
+    check_dependencies
+    start_temp_dir
+    fetch_release_metadata
+    comparison=$(version_compare "$RELEASE_VERSION" "$CLI_VERSION") ||
+        die "Could not compare release versions" "$E_RELEASE"
+    if ((comparison == 0)); then
+        info "intlimiter $CLI_VERSION is already up to date"
+        return 0
+    fi
+    if ((comparison < 0)); then
+        info "Installed intlimiter $CLI_VERSION is newer than the latest stable release $RELEASE_VERSION"
+        return 0
+    fi
+
+    if ((EUID != 0)); then
+        command -v sudo > /dev/null 2>&1 || die "sudo is required to install an update" "$E_PERM"
+        helper_path=$(cd -- "$(dirname -- "$0")" && pwd -P)/$(basename -- "$0")
+        if ! sudo -- "$helper_path" update --cli-version "$CLI_VERSION"; then
+            die "Privileged intlimiter update failed" "$E_INSTALL"
+        fi
+        return 0
+    fi
+
+    ensure_install_dir
+    acquire_install_lock
+    fetch_and_verify_assets
+    install_verified_pair
+    current_version=$(read_installed_version "$INSTALL_DIR/intlimiter") ||
+        die "Could not read the installed intlimiter version after update" "$E_INSTALL"
+    info "intlimiter is now at version $current_version"
+}
+
+main() {
+    local operation=${1:-} cli_version=""
+    shift || true
+    case "$operation" in
+        install)
+            [[ $# -eq 0 ]] || die "Usage: intlimiter-update install" "$E_ARGS"
+            perform_install
+            ;;
+        update)
+            [[ "$#" -eq 2 && "$1" == "--cli-version" ]] ||
+                die "Usage: intlimiter-update update --cli-version <version>" "$E_ARGS"
+            cli_version=$2
+            perform_update "$cli_version"
+            ;;
+        *)
+            die "Usage: intlimiter-update install | update --cli-version <version>" "$E_ARGS"
+            ;;
+    esac
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    trap cleanup_on_exit EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+    main "$@"
+fi

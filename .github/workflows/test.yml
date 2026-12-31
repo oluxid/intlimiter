@@ -3,6 +3,7 @@ name: Test intlimiter
 on:
   push:
     branches: [main]
+    tags: ["v*", "V*"]
   pull_request:
     branches: [main]
 
@@ -19,11 +20,28 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Install ShellCheck and shfmt
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes jq shellcheck shfmt
+
       - name: Verify script syntax
-        run: bash -n intlimiter
+        run: |
+          for script in intlimiter intlimiter-update install.sh tests/test-qdisc-ownership.sh tests/test-updates.sh; do
+            bash -n "$script"
+          done
+
+      - name: Run ShellCheck
+        run: shellcheck intlimiter intlimiter-update install.sh tests/test-qdisc-ownership.sh tests/test-updates.sh
+
+      - name: Verify shfmt formatting
+        run: shfmt -d -i 4 -ci intlimiter intlimiter-update install.sh tests/test-qdisc-ownership.sh tests/test-updates.sh
 
       - name: Test qdisc ownership and cleanup
         run: bash tests/test-qdisc-ownership.sh
+
+      - name: Test release updates and installation safety
+        run: bash tests/test-updates.sh
 
       - name: Load required kernel modules
         run: |
@@ -172,3 +190,45 @@ jobs:
         run: |
           sudo ./intlimiter --debug --down --mbit 10 --interface ${{ steps.detect_iface.outputs.interface }}
           sudo ./intlimiter --clear
+
+  release:
+    name: Publish stable GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/V')
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout tagged source
+        uses: actions/checkout@v4
+
+      - name: Validate stable tag and embedded version
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          [[ "$RELEASE_TAG" =~ ^[vV](0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ ]]
+          CLI_VERSION=$(sed -n 's/^readonly INTLIMITER_VERSION="\([^"]*\)"$/\1/p' intlimiter)
+          HELPER_VERSION=$(sed -n 's/^readonly INTLIMITER_UPDATE_VERSION="\([^"]*\)"$/\1/p' intlimiter-update)
+          test -n "$CLI_VERSION"
+          test "${RELEASE_TAG,,}" = "v$CLI_VERSION"
+          test "$HELPER_VERSION" = "$CLI_VERSION"
+
+      - name: Build release assets and checksums
+        run: |
+          mkdir release
+          install -m 0755 intlimiter intlimiter-update release/
+          (cd release && sha256sum intlimiter intlimiter-update > SHA256SUMS)
+
+      - name: Publish stable release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          files: |
+            release/intlimiter
+            release/intlimiter-update
+            release/SHA256SUMS
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

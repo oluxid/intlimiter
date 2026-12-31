@@ -16,16 +16,16 @@ setup_mocks() {
     export PATH="$TEST_DIR/bin:$BASE_PATH"
     mkdir -p "$TEST_TC_DIR" "$TEST_IFB_DIR" "$INTLIMITER_STATE_DIR" "$TEST_DIR/bin"
 
-    cat > "$TEST_DIR/bin/sudo" << 'MOCK'
+    cat >"$TEST_DIR/bin/sudo" <<'MOCK'
 #!/bin/bash
 [[ "${1:-}" == "-n" ]] && shift
 exec "$@"
 MOCK
-    cat > "$TEST_DIR/bin/modprobe" << 'MOCK'
+    cat >"$TEST_DIR/bin/modprobe" <<'MOCK'
 #!/bin/bash
 exit 0
 MOCK
-    cat > "$TEST_DIR/bin/ip" << 'MOCK'
+    cat >"$TEST_DIR/bin/ip" <<'MOCK'
 #!/bin/bash
 if [[ "$1" == "link" && "$2" == "show" ]]; then
     [[ "$3" == "eth0" || -e "$TEST_IFB_DIR/$3" ]]
@@ -42,7 +42,7 @@ if [[ "$1" == "link" && "$2" == "del" ]]; then
 fi
 exit 0
 MOCK
-    cat > "$TEST_DIR/bin/tc" << 'MOCK'
+    cat >"$TEST_DIR/bin/tc" <<'MOCK'
 #!/bin/bash
 [[ "${1:-}" == "-d" ]] && shift
 cmd=$1
@@ -142,8 +142,8 @@ MOCK
 }
 
 setup_mocks unmanaged-root
-printf '%s\n' 'qdisc fq_codel 0: root refcnt 2' > "$TEST_TC_DIR/eth0.qdiscs"
-if "$ROOT/intlimiter" --up --mbit 10 --interface eth0 > "$TEST_DIR/output" 2>&1; then
+printf '%s\n' 'qdisc fq_codel 0: root refcnt 2' >"$TEST_TC_DIR/eth0.qdiscs"
+if "$ROOT/intlimiter" --up --mbit 10 --interface eth0 >"$TEST_DIR/output" 2>&1; then
     echo "Expected upload to refuse an unmanaged root qdisc" >&2
     exit 1
 fi
@@ -152,14 +152,14 @@ grep -q '^qdisc fq_codel 0: root' "$TEST_TC_DIR/eth0.qdiscs"
 [[ ! -e "$INTLIMITER_STATE_DIR/eth0.up.state" ]]
 
 setup_mocks shared-clsact
-printf '%s\n' 'qdisc clsact ffff: parent ffff:fff1' > "$TEST_TC_DIR/eth0.qdiscs"
+printf '%s\n' 'qdisc clsact ffff: parent ffff:fff1' >"$TEST_TC_DIR/eth0.qdiscs"
 printf '%s|%s|%s|%s|filter protocol ip pref 49152 flower chain 0 handle 9:1:1\n' \
-    'ffff:fff2' 'ip' '49152' '9:1:1' > "$TEST_TC_DIR/eth0.filters"
+    'ffff:fff2' 'ip' '49152' '9:1:1' >"$TEST_TC_DIR/eth0.filters"
 printf '%s|%s|%s|%s|filter protocol ipv6 pref 49153 flower chain 0 handle 9:1:2\n' \
-    'ffff:fff2' 'ipv6' '49153' '9:1:2' >> "$TEST_TC_DIR/eth0.filters"
+    'ffff:fff2' 'ipv6' '49153' '9:1:2' >>"$TEST_TC_DIR/eth0.filters"
 printf '%s|%s|%s|%s|filter protocol ip pref 49154 flower chain 0 handle 9:1:3\n' \
-    'ffff:fff3' 'ip' '49154' '9:1:3' >> "$TEST_TC_DIR/eth0.filters"
-if ! "$ROOT/intlimiter" --down --mbit 10 --interface eth0 > /dev/null; then
+    'ffff:fff3' 'ip' '49154' '9:1:3' >>"$TEST_TC_DIR/eth0.filters"
+if ! "$ROOT/intlimiter" --down --mbit 10 --interface eth0 >/dev/null; then
     cat "$TEST_TC_DIR/eth0.filters" >&2
     cat "$TEST_TC_DIR/current_ifb" >&2
     exit 1
@@ -168,7 +168,7 @@ grep -q '^FILTER_PARENT=ffff:fff2$' "$INTLIMITER_STATE_DIR/eth0.down.state"
 grep -q '^FILTER_PREF=49154$' "$INTLIMITER_STATE_DIR/eth0.down.state"
 [[ $(awk -F'|' '$1 == "ffff:fff2" && $2 == "ip" {count++} END {print count+0}' "$TEST_TC_DIR/eth0.filters") -eq 2 ]]
 [[ $(awk -F'|' '$1 == "ffff:fff2" && $2 == "ipv6" {count++} END {print count+0}' "$TEST_TC_DIR/eth0.filters") -eq 2 ]]
-"$ROOT/intlimiter" --clear --interface eth0 > /dev/null
+"$ROOT/intlimiter" --clear --interface eth0 >/dev/null
 grep -q '^qdisc clsact ffff: ' "$TEST_TC_DIR/eth0.qdiscs"
 grep -q '^ffff:fff2|ip|49152|9:1:1|' "$TEST_TC_DIR/eth0.filters"
 grep -q '^ffff:fff2|ipv6|49153|9:1:2|' "$TEST_TC_DIR/eth0.filters"
@@ -176,37 +176,37 @@ grep -q '^ffff:fff3|ip|49154|9:1:3|' "$TEST_TC_DIR/eth0.filters"
 [[ ! -e "$INTLIMITER_STATE_DIR/eth0.down.state" ]]
 
 setup_mocks existing-ingress
-printf '%s\n' 'qdisc ingress ffff: parent ffff:fff1' > "$TEST_TC_DIR/eth0.qdiscs"
-"$ROOT/intlimiter" --down --mbit 10 --interface eth0 > /dev/null
+printf '%s\n' 'qdisc ingress ffff: parent ffff:fff1' >"$TEST_TC_DIR/eth0.qdiscs"
+"$ROOT/intlimiter" --down --mbit 10 --interface eth0 >/dev/null
 grep -q '^FILTER_PARENT=ffff:$' "$INTLIMITER_STATE_DIR/eth0.down.state"
 grep -q '^qdisc ingress ffff: ' "$TEST_TC_DIR/eth0.qdiscs"
-"$ROOT/intlimiter" --clear --interface eth0 > /dev/null
+"$ROOT/intlimiter" --clear --interface eth0 >/dev/null
 grep -q '^qdisc ingress ffff: ' "$TEST_TC_DIR/eth0.qdiscs"
 [[ ! -e "$INTLIMITER_STATE_DIR/eth0.down.state" ]]
 
 setup_mocks priority-race
-printf '%s\n' 'qdisc clsact ffff: parent ffff:fff1' > "$TEST_TC_DIR/eth0.qdiscs"
+printf '%s\n' 'qdisc clsact ffff: parent ffff:fff1' >"$TEST_TC_DIR/eth0.qdiscs"
 export TEST_RACE_PRIORITY=49152
-if "$ROOT/intlimiter" --down --mbit 10 --interface eth0 > "$TEST_DIR/output" 2>&1; then
+if "$ROOT/intlimiter" --down --mbit 10 --interface eth0 >"$TEST_DIR/output" 2>&1; then
     echo "Expected a concurrent priority claim to fail safely" >&2
     exit 1
 fi
 unset TEST_RACE_PRIORITY
 grep -q 'claimed concurrently' "$TEST_DIR/output"
-[[ $(wc -l < "$TEST_TC_DIR/eth0.filters") -eq 1 ]]
+[[ $(wc -l <"$TEST_TC_DIR/eth0.filters") -eq 1 ]]
 grep -q '|ip|49152||filter protocol ip pref 49152 flower' "$TEST_TC_DIR/eth0.filters"
 [[ ! -e "$INTLIMITER_STATE_DIR/eth0.down.state" ]]
 
 setup_mocks replaced-filter
-printf '%s\n' 'qdisc clsact ffff: parent ffff:fff1' > "$TEST_TC_DIR/eth0.qdiscs"
-"$ROOT/intlimiter" --down --mbit 10 --interface eth0 > /dev/null
+printf '%s\n' 'qdisc clsact ffff: parent ffff:fff1' >"$TEST_TC_DIR/eth0.qdiscs"
+"$ROOT/intlimiter" --down --mbit 10 --interface eth0 >/dev/null
 pref=$(sed -n 's/^FILTER_PREF=//p' "$INTLIMITER_STATE_DIR/eth0.down.state")
 handle=$(sed -n 's/^FILTER_HANDLE=//p' "$INTLIMITER_STATE_DIR/eth0.down.state")
 ifb=$(sed -n 's/^IFB_DEV=//p' "$INTLIMITER_STATE_DIR/eth0.down.state")
 awk -F'|' -v OFS='|' -v pref="$pref" '$2 == "ip" && $3 == pref { $4 = "9:1:1"; $5 = "filter protocol ip pref " pref " flower chain 0 handle 9:1:1"; found = 1 } { print } END { if (!found) exit 1 }' \
-    "$TEST_TC_DIR/eth0.filters" > "$TEST_TC_DIR/eth0.filters.tmp"
+    "$TEST_TC_DIR/eth0.filters" >"$TEST_TC_DIR/eth0.filters.tmp"
 mv "$TEST_TC_DIR/eth0.filters.tmp" "$TEST_TC_DIR/eth0.filters"
-if "$ROOT/intlimiter" --clear --interface eth0 > "$TEST_DIR/output" 2>&1; then
+if "$ROOT/intlimiter" --clear --interface eth0 >"$TEST_DIR/output" 2>&1; then
     echo "Expected clear to preserve a replaced filter" >&2
     cat "$TEST_DIR/output" "$TEST_TC_DIR/eth0.filters" "$INTLIMITER_STATE_DIR/eth0.down.state" >&2
     exit 1
@@ -220,12 +220,12 @@ grep -q "handle 9:1:1" "$TEST_TC_DIR/eth0.filters"
 [[ -e "$TEST_IFB_DIR/$ifb" ]]
 
 setup_mocks rollback
-if ! "$ROOT/intlimiter" --up --mbit 10 --interface eth0 > "$TEST_DIR/output" 2>&1; then
+if ! "$ROOT/intlimiter" --up --mbit 10 --interface eth0 >"$TEST_DIR/output" 2>&1; then
     cat "$TEST_DIR/output" >&2
     exit 1
 fi
 export TEST_FAIL_IPV6_FILTER=1
-if "$ROOT/intlimiter" --down --mbit 5 --interface eth0 > "$TEST_DIR/output" 2>&1; then
+if "$ROOT/intlimiter" --down --mbit 5 --interface eth0 >"$TEST_DIR/output" 2>&1; then
     echo "Expected the injected download setup failure" >&2
     exit 1
 fi
@@ -239,15 +239,15 @@ if awk -F'|' '$1 == "ffff:" || $1 == "ffff:fff2" {print; found = 1} END {exit !f
     exit 1
 fi
 
-"$ROOT/intlimiter" --down --mbit 5 --interface eth0 > /dev/null
+"$ROOT/intlimiter" --down --mbit 5 --interface eth0 >/dev/null
 first_ifb=$(sed -n 's/^IFB_DEV=//p' "$INTLIMITER_STATE_DIR/eth0.down.state")
-"$ROOT/intlimiter" --down --mbit 6 --interface eth0 > /dev/null
+"$ROOT/intlimiter" --down --mbit 6 --interface eth0 >/dev/null
 second_ifb=$(sed -n 's/^IFB_DEV=//p' "$INTLIMITER_STATE_DIR/eth0.down.state")
 [[ "$first_ifb" != "$second_ifb" ]]
 [[ ! -e "$TEST_IFB_DIR/$first_ifb" ]]
 [[ $(awk -F'|' '$1 == "ffff:" {count++} END {print count+0}' "$TEST_TC_DIR/eth0.filters") -eq 2 ]]
-"$ROOT/intlimiter" --clear --interface eth0 > /dev/null
-"$ROOT/intlimiter" --clear --interface eth0 > /dev/null
+"$ROOT/intlimiter" --clear --interface eth0 >/dev/null
+"$ROOT/intlimiter" --clear --interface eth0 >/dev/null
 if grep -q '^qdisc htb 7f00: root' "$TEST_TC_DIR/eth0.qdiscs"; then
     echo "Expected clear to remove the owned HTB root qdisc" >&2
     exit 1
