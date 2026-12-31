@@ -22,6 +22,9 @@ jobs:
       - name: Verify script syntax
         run: bash -n intlimiter
 
+      - name: Test qdisc ownership and cleanup
+        run: bash tests/test-qdisc-ownership.sh
+
       - name: Load required kernel modules
         run: |
           sudo modprobe ifb
@@ -75,8 +78,21 @@ jobs:
       - name: Test upload limit (--up --mbit)
         run: |
           sudo ./intlimiter --clear
-          sudo ./intlimiter --up --mbit 50 --interface ${{ steps.detect_iface.outputs.interface }}
-          sudo ./intlimiter --status
+          IFACE="${{ steps.detect_iface.outputs.interface }}"
+          ROOT_QDISC=$(sudo tc qdisc show dev "$IFACE" | awk '$4 == "root" {print; exit}')
+          if [ -n "$ROOT_QDISC" ]; then
+            BEFORE=$(sudo tc qdisc show dev "$IFACE")
+            if sudo ./intlimiter --up --mbit 50 --interface "$IFACE"; then
+              echo "ERROR: Should refuse to replace an unmanaged root qdisc"
+              exit 1
+            fi
+            AFTER=$(sudo tc qdisc show dev "$IFACE")
+            test "$BEFORE" = "$AFTER"
+          else
+            sudo ./intlimiter --up --mbit 50 --interface "$IFACE"
+            sudo ./intlimiter --status
+            sudo ./intlimiter --clear
+          fi
 
       - name: Test download limit with mbyte (--down --mbyte)
         run: |
@@ -91,10 +107,21 @@ jobs:
 
       - name: Test batch limits and IPv6-aware configuration
         run: |
-          sudo ./intlimiter --down --mbit 20 --interface "${{ steps.detect_iface.outputs.interface }}" \
-            --up --mbit 10 --interface "${{ steps.detect_iface.outputs.interface }}"
-          sudo ./intlimiter --status
-          sudo ./intlimiter --clear --interface "${{ steps.detect_iface.outputs.interface }}"
+          IFACE="${{ steps.detect_iface.outputs.interface }}"
+          ROOT_QDISC=$(sudo tc qdisc show dev "$IFACE" | awk '$4 == "root" {print; exit}')
+          if [ -n "$ROOT_QDISC" ]; then
+            if sudo ./intlimiter --down --mbit 20 --interface "$IFACE" \
+              --up --mbit 10 --interface "$IFACE"; then
+              echo "ERROR: Should refuse to replace an unmanaged root qdisc"
+              exit 1
+            fi
+            sudo ./intlimiter --clear --interface "$IFACE"
+          else
+            sudo ./intlimiter --down --mbit 20 --interface "$IFACE" \
+              --up --mbit 10 --interface "$IFACE"
+            sudo ./intlimiter --status
+            sudo ./intlimiter --clear --interface "$IFACE"
+          fi
 
       - name: Test invalid interface handling
         run: |

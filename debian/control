@@ -4,12 +4,12 @@ Priority: optional
 Maintainer: Milan Veenhoven <os@zoringroup.com>
 Build-Depends: debhelper-compat (= 13)
 Standards-Version: 4.6.0
-Homepage: https://github.com/gmamergame/intlimiter
+Homepage: https://github.com/oluxid/intlimiter
 
 Package: intlimiter
 Architecture: all
-Depends: iproute2, sudo, util-linux, gawk, grep
+Depends: iproute2, sudo, util-linux, gawk, grep, kmod
 Description: Simple bandwidth limiter for Linux
- A command-line tool to limit network interface bandwidth using Linux
- traffic control (tc). Supports limiting download and upload speeds
- independently, with automatic network interface detection.
+A command-line tool to limit network interface bandwidth using Linux
+traffic control (tc). Supports limiting download and upload speeds
+independently, with automatic network interface detection.

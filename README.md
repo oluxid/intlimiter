@@ -70,6 +70,7 @@ intlimiter --debug --down --mbit 50
 - Download limiting uses IFB (Intermediate Functional Block) to shape ingress traffic
 - Upload limiting uses HTB (Hierarchical Token Bucket) on egress
 - Requires root privileges for traffic control operations
+- Upload setup requires an unused root qdisc; download setup requires no existing ingress or `clsact` qdisc. intlimiter refuses to replace or reuse existing qdiscs.
 
 ## State and Concurrency
 
@@ -78,14 +79,17 @@ intlimiter --debug --down --mbit 50
 - Download limits allocate an unused IFB device per interface
 - `--clear --interface <iface>` clears one interface; `--clear` without an interface clears all tracked limits
 - Both IPv4 and IPv6 traffic are redirected and shaped
+- intlimiter marks its state and uses a dedicated HTB handle; clear and rollback only remove resources owned by intlimiter
+- State files created before ownership tracking are left untouched by `--clear`; review and remove any legacy traffic-control configuration manually
 
 ## Development
 
 ```bash
 bash -n intlimiter
+bash tests/test-qdisc-ownership.sh
 ```
 
-This performs a syntax check on the main script.
+These validate script syntax and exercise qdisc ownership, conflict handling, rollback, and cleanup with mocked system commands.
 
 ## Contributing
 
