@@ -397,11 +397,11 @@ filter_pref_is_exclusive() {
 }
 
 new_filter_handle() {
-    local htid hash node
-    htid=$((RANDOM % 4095 + 1))
-    hash=$((RANDOM % 255 + 1))
+    local node
+    # tc u32's default root table is 0x800:0. A random htid points at
+    # a hash table that does not exist and is rejected by the kernel.
     node=$((RANDOM % 4095 + 1))
-    printf '%x:%x:%x\n' "$htid" "$hash" "$node"
+    printf '800:0:%x\n' "$node"
 }
 
 teardown_ifb() {
